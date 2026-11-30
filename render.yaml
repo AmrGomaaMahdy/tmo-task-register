@@ -1,34 +1,18 @@
-# Render Blueprint for production on a Render Pro workspace.
+# Render Blueprint for production on a paid Render workspace (Pro plan).
 #   Render dashboard -> New -> Blueprint -> pick this repository -> Apply.   Full steps: docs/render.md
 #
-# What the Pro workspace adds, and how this file uses it (1.41):
-#   autoscaling           the API runs 1 to 3 instances and adds one when CPU or memory stays high
-#                         (Hobby workspaces can only scale by hand). Sessions, sign-in lockouts and the
-#                         settings live in Postgres, so every instance sees the same state.
-#   database high availability
-#                         ready to switch on (a standby copy in another zone, automatic failover). It needs a
-#                         database plan with at least 1 CPU (this file uses 1c-2g) and doubles the database
-#                         cost, so it stays off until you set highAvailability.enabled to true below.
-#   point-in-time recovery  the database can be brought back to any moment of the past 7 days.
-#   private network       the database accepts connections only from the services of this workspace.
-#   preview environments  available on Pro, left off: a preview copies the whole stack (with its own database)
-#                         for each pull request. Set previews.generation to manual to use them on request.
-#   team members          unlimited on Pro: invite the people who manage the deployment in the dashboard.
-#
-# It creates three resources in one region (Frankfurt, the closest Render region to Saudi Arabia):
-#   task-register-db            Render Postgres 16 (1 CPU, 2 GB): point-in-time recovery for the past
-#                               7 days, reachable only from the services below (private network)
-#   task-register-api           Django + DRF (gunicorn) on Render's native Python runtime, autoscaled from
-#                               1 to 3 instances; migrations and set-up run once in the pre-deploy step,
-#                               so a failed migration never goes live
+# It creates four resources in one region (Frankfurt, the closest Render region to Saudi Arabia):
+#   task-register-db            Render Postgres 16, paid: point-in-time recovery for the past 7 days on a
+#                               Pro workspace, reachable only from the services below (private network)
+#   task-register-api           Django + DRF (gunicorn) on Render's native Python runtime; migrations and
+#                               set-up run in the pre-deploy step, so a failed migration never goes live
 #   task-register               the React app as a static site; it forwards /api, /admin and /static to
 #                               the API, so the browser sees one address (cookies and CSRF just work)
+#   task-register-daily-backup  a cron job every night at 01:00 Riyadh time: a full copy of the data as a
+#                               restore point, the last 7 kept (Backup & restore in the application)
 #
-# Backups (1.44): no backup job here. The database is backed up by Render (point-in-time recovery, and the
-# daily or weekly backups set up in the Render dashboard); see docs/render.md.
-#
-# Instance types use Render's current names (since August 2026): 1c-2g was "Standard". Change them here, or later in the dashboard, as usage grows: 2c-4g (the former "Pro") for
-# the API if pages slow down with many people signed in, 1c-4g or 2c-8g for the database.
+# Instance types use Render's current names (since August 2026): 1c-2g was "Standard", 0.5c-512mb
+# "Starter"; database 0.5c-1g. Change them here, or later in the dashboard, as usage grows.
 #
 # The addresses below assume Render keeps the service names (task-register.onrender.com and
 # task-register-api.onrender.com). With a custom domain, or if Render adds a suffix to a taken name, update
@@ -40,17 +24,13 @@ previews:
 
 databases:
   - name: task-register-db
-    plan: 1c-2g
+    plan: 0.5c-1g
     region: frankfurt
     postgresMajorVersion: "16"
     databaseName: task_register
     user: task_register
     diskSizeGB: 15
     storageAutoscalingEnabled: true
-    # Pro workspace: a standby in another zone takes over automatically if the primary fails. Doubles the
-    # database cost; switch on when the register becomes business-critical.
-    highAvailability:
-      enabled: false
     # Only the services of this workspace and region can connect (private network). To use psql or a
     # database tool from your computer, add your office's public address here (CIDR, e.g. 203.0.113.4/32).
     ipAllowList: []
@@ -63,13 +43,7 @@ services:
     plan: 1c-2g
     region: frankfurt
     rootDir: backend
-    # Pro workspace autoscaling: one instance most of the time, up to three under load. Each instance runs
-    # 3 gunicorn workers; every instance is billed at the same plan while it runs.
-    scaling:
-      minInstances: 1
-      maxInstances: 3
-      targetCPUPercent: 70
-      targetMemoryPercent: 75
+    numInstances: 1
     buildCommand: pip install -r requirements.txt && python manage.py collectstatic --noinput
     # Runs before each deploy goes live: migrations, roles and permissions, the organisation's initial data
     # (work groups, lists, members and their accounts; missing records only), the administrator from
@@ -100,9 +74,9 @@ services:
         value: "false"
       # The API's own address is added automatically (RENDER_EXTERNAL_HOSTNAME); this adds the web app's.
       - key: DJANGO_ALLOWED_HOSTS
-        value: task-register.onrender.com
+        value: task-register-2ycg.onrender.com
       - key: DJANGO_CSRF_TRUSTED_ORIGINS
-        value: https://task-register.onrender.com
+        value: https://task-register-2ycg.onrender.com
       # HTTPS only: secure cookies, redirect plain HTTP, and ask browsers to stay on HTTPS for a year.
       - key: DJANGO_SECURE_COOKIES
         value: "true"
@@ -146,6 +120,35 @@ services:
       - key: DEFAULT_FROM_EMAIL
         value: TMO Task Register <no-reply@al-ayuni.com>
 
+  # ---- Nightly backup -----------------------------------------------------------------------------
+  - type: cron
+    name: task-register-daily-backup
+    runtime: python
+    plan: 0.5c-512mb
+    region: frankfurt
+    rootDir: backend
+    # 22:00 UTC = 01:00 in Riyadh (UTC+3), every day.
+    schedule: "0 22 * * *"
+    buildCommand: pip install -r requirements.txt
+    startCommand: python manage.py daily_backup
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: task-register-db
+          property: connectionString
+      # The same secret key as the API (sessions and stored passwords stay readable).
+      - key: DJANGO_SECRET_KEY
+        fromService:
+          type: web
+          name: task-register-api
+          envVarKey: DJANGO_SECRET_KEY
+      - key: DJANGO_DEBUG
+        value: "false"
+      - key: DJANGO_ALLOWED_HOSTS
+        value: localhost
+
   # ---- React web app ------------------------------------------------------------------------------
   - type: web
     name: task-register
@@ -188,10 +191,10 @@ services:
     routes:
       - type: rewrite
         source: /api/*
-        destination: https://task-register-api.onrender.com/api/*
+        destination: https://task-register-api-4n7y.onrender.com/api/*
       - type: rewrite
         source: /admin/*
-        destination: https://task-register-api.onrender.com/admin/*
+        destination: https://task-register-api-4n7y.onrender.com/admin/*
       - type: rewrite
         source: /static/*
         destination: https://task-register-api.onrender.com/static/*
